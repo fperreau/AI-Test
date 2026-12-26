@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/fperreau/AI-Test/internal/translator"
@@ -42,10 +43,15 @@ func OptimizeYAML(yamlIntermediate *translator.YAMLIntermediate) (string, error)
 	// Write the post_files section
 	if len(yamlIntermediate.Files) > 0 {
 		yamlBuilder.WriteString("    post_files:\n")
-		for path, content := range yamlIntermediate.Files {
+		paths := make([]string, 0, len(yamlIntermediate.Files))
+		for path := range yamlIntermediate.Files {
+			paths = append(paths, path)
+		}
+		sort.Strings(paths)
+		for _, path := range paths {
 			yamlBuilder.WriteString(fmt.Sprintf("      - path: %s\n", path))
 			yamlBuilder.WriteString("        content: |\n")
-			lines := strings.Split(content, "\n")
+			lines := strings.Split(yamlIntermediate.Files[path], "\n")
 			for _, line := range lines {
 				yamlBuilder.WriteString(fmt.Sprintf("          %s\n", line))
 			}

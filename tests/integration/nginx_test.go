@@ -88,7 +88,7 @@ http {
 
 	// Run the conversion tool
 	cmd := exec.Command("go", "run", "main.go", dockerfilePath)
-	cmd.Dir = tempDir
+	cmd.Dir = "../.."
 	output, err := cmd.CombinedOutput()
 	assert.NoError(t, err, string(output))
 

@@ -1,8 +1,12 @@
 package translator
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/fperreau/AI-Test/internal/parser"
 )
@@ -20,6 +24,8 @@ func TranslateDockerfile(dockerfile *parser.Dockerfile) (*YAMLIntermediate, erro
 
 	for _, instruction := range dockerfile.Instructions {
 		switch instruction.Type {
+		case "FROM":
+			continue
 		case "RUN":
 			script, err := translateRun(instruction)
 			if err != nil {
@@ -27,7 +33,7 @@ func TranslateDockerfile(dockerfile *parser.Dockerfile) (*YAMLIntermediate, erro
 			}
 			yaml.Scripts = append(yaml.Scripts, script)
 		case "COPY":
-			err := translateCopy(instruction, yaml)
+			err := translateCopy(instruction, dockerfile.SourceDir, yaml)
 			if err != nil {
 				return nil, err
 			}
@@ -47,45 +53,103 @@ func TranslateDockerfile(dockerfile *parser.Dockerfile) (*YAMLIntermediate, erro
 }
 
 func translateRun(instruction parser.Instruction) (string, error) {
-	// Extract the command from the RUN instruction
-	parts := strings.SplitN(instruction.Content, " ", 2)
-	if len(parts) < 2 {
+	cmd := instructionArguments(instruction.Content)
+	if cmd == "" {
 		return "", fmt.Errorf("invalid RUN instruction: %s", instruction.Content)
 	}
-	cmd := parts[1]
 
-	// Return the command as a script
-	return cmd, nil
+	return strings.Join(strings.Fields(cmd), " "), nil
 }
 
-func translateCopy(instruction parser.Instruction, yaml *YAMLIntermediate) error {
-	// Parse the COPY instruction
-	parts := strings.Fields(instruction.Content)
-	if len(parts) < 3 {
+func translateCopy(instruction parser.Instruction, sourceDir string, yaml *YAMLIntermediate) error {
+	parts, err := copyArguments(instruction.Content)
+	if err != nil {
+		return err
+	}
+	if len(parts) < 2 {
 		return fmt.Errorf("invalid COPY instruction: %s", instruction.Content)
 	}
 
-	src := parts[1]
-	dest := parts[2]
+	dest := parts[len(parts)-1]
+	for _, src := range parts[:len(parts)-1] {
+		sourcePath := src
+		if !filepath.IsAbs(sourcePath) {
+			sourcePath = filepath.Join(sourceDir, sourcePath)
+		}
 
-	// For simplicity, we'll assume the source is a file in the current directory
-	// In a real implementation, you would need to read the file content
-	content := fmt.Sprintf("# Content of %s\n", src)
+		info, err := os.Stat(sourcePath)
+		if err != nil {
+			return fmt.Errorf("invalid COPY source %s: %w", src, err)
+		}
 
-	// Add the file to the YAML intermediate structure
-	yaml.Files[dest] = content
+		if !info.IsDir() {
+			content, err := os.ReadFile(sourcePath)
+			if err != nil {
+				return fmt.Errorf("invalid COPY source %s: %w", src, err)
+			}
+			destination := dest
+			if strings.HasSuffix(dest, "/") {
+				destination = filepath.Join(dest, filepath.Base(sourcePath))
+			}
+			yaml.Files[filepath.ToSlash(destination)] = string(content)
+			continue
+		}
+
+		err = filepath.WalkDir(sourcePath, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() {
+				return nil
+			}
+
+			content, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			relativePath, err := filepath.Rel(sourcePath, path)
+			if err != nil {
+				return err
+			}
+			destination := filepath.Join(dest, relativePath)
+			yaml.Files[filepath.ToSlash(destination)] = string(content)
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("invalid COPY source %s: %w", src, err)
+		}
+	}
 
 	return nil
 }
 
+func instructionArguments(content string) string {
+	content = strings.TrimSpace(content)
+	if index := strings.IndexFunc(content, unicode.IsSpace); index >= 0 {
+		return strings.TrimSpace(content[index:])
+	}
+	return ""
+}
+
+func copyArguments(content string) ([]string, error) {
+	args := instructionArguments(content)
+	if strings.HasPrefix(args, "[") {
+		var parts []string
+		if err := json.Unmarshal([]byte(args), &parts); err != nil {
+			return nil, fmt.Errorf("invalid COPY instruction: %s", content)
+		}
+		return parts, nil
+	}
+	return strings.Fields(args), nil
+}
+
 func translateExpose(instruction parser.Instruction) string {
-	// Parse the EXPOSE instruction
-	parts := strings.Fields(instruction.Content)
-	if len(parts) < 2 {
+	parts := strings.Fields(instructionArguments(instruction.Content))
+	if len(parts) == 0 {
 		return fmt.Sprintf("# Invalid EXPOSE instruction: %s", instruction.Content)
 	}
 
-	port := parts[1]
+	port := parts[0]
 
 	// Generate the post-script to configure the port
 	return fmt.Sprintf(`#!/bin/sh
@@ -93,17 +157,20 @@ incus config device add ${CONTAINER_NAME} nginx-port proxy listen=tcp:0.0.0.0:%s
 }
 
 func translateCMD(instruction parser.Instruction) string {
-	// Parse the CMD instruction
-	parts := strings.Fields(instruction.Content)
-	if len(parts) < 2 {
+	args := instructionArguments(instruction.Content)
+	if args == "" {
 		return fmt.Sprintf("# Invalid CMD instruction: %s", instruction.Content)
 	}
 
-	// Extract the command and arguments
-	cmd := parts[1]
-	args := strings.Join(parts[2:], " ")
+	if strings.HasPrefix(args, "[") {
+		var command []string
+		if err := json.Unmarshal([]byte(args), &command); err != nil || len(command) == 0 {
+			return fmt.Sprintf("# Invalid CMD instruction: %s", instruction.Content)
+		}
+		args = strings.Join(command, " ")
+	}
 
 	// Generate the post-script to start the service
 	return fmt.Sprintf(`#!/bin/sh
-incus exec ${CONTAINER_NAME} -- %s %s`, cmd, args)
+incus exec ${CONTAINER_NAME} -- %s`, args)
 }

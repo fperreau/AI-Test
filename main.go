@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io/ioutil"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/fperreau/AI-Test/internal/optimizer"
 	"github.com/fperreau/AI-Test/internal/parser"
@@ -33,6 +35,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	dockerfile.SourceDir = filepath.Dir(dockerfilePath)
+
 	// Translate the Dockerfile to intermediate YAML
 	yamlIntermediate, err := translator.TranslateDockerfile(dockerfile)
 	if err != nil {
@@ -48,6 +52,5 @@ func main() {
 	}
 
 	// Write the final YAML to stdout
-	fmt.Println(finalYAML)
+	fmt.Print(strings.TrimSuffix(finalYAML, "\n"))
 }
-
