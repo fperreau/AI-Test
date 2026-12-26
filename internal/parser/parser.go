@@ -1,6 +1,8 @@
 package parser
 
 import (
+	"strings"
+
 	"github.com/moby/buildkit/frontend/dockerfile/parser"
 )
 
@@ -15,7 +17,7 @@ type Instruction struct {
 }
 
 func ParseDockerfile(content string) (*Dockerfile, error) {
-	result, err := parser.Parse([]byte(content))
+	result, err := parser.Parse(strings.NewReader(content))
 	if err != nil {
 		return nil, err
 	}
@@ -23,7 +25,7 @@ func ParseDockerfile(content string) (*Dockerfile, error) {
 	var instructions []Instruction
 	for _, child := range result.AST.Children {
 		instructions = append(instructions, Instruction{
-			Type:    child.Value,
+			Type:    strings.ToUpper(child.Value),
 			Content: child.Original,
 			Line:    child.StartLine,
 		})
