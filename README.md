@@ -1,122 +1,116 @@
 # Dockerfile to Distrobuilder Converter
 
-This tool converts Dockerfiles to YAML configurations compatible with [distrobuilder](https://github.com/lxc/distrobuilder), used for building Incus/LXD images.
+This tool converts a Dockerfile into a [Distrobuilder](https://github.com/lxc/distrobuilder) definition for building Incus images.
 
-## Features
+## Supported instructions
 
-- Convert Dockerfile instructions to distrobuilder YAML
-- Handle common Dockerfile instructions (FROM, RUN, COPY, EXPOSE, CMD)
-- Generate post-build scripts for Incus configuration
-- Optimize the generated YAML
+| Dockerfile instruction | Generated configuration |
+| --- | --- |
+| `FROM` | Selects the source image with `source.downloader: docker-http` and `source.url`. The image name, tag, and optional `--platform` also populate the `image` section. |
+| `RUN` | Generates a `post-unpack` action. Consecutive commands are chained with `&&`. |
+| `COPY` | Reads files relative to the Dockerfile and generates `files` entries with `generator: dump`. Directories are copied recursively. |
+| `ENTRYPOINT` | Generates `/usr/local/bin/docker-entrypoint` with mode `0755`. |
+| `CMD` | Supplies the default arguments to the generated entrypoint script. |
+| `EXPOSE` | Adds a YAML comment documenting the port. Configure the corresponding Incus device on the instance separately. |
+
+Unsupported instructions are emitted as YAML comments. Multi-stage Dockerfiles and `FROM scratch` are not supported. The architecture defaults to `amd64`; for example, `FROM --platform=linux/arm64 ubuntu:22.04` selects `arm64`.
+
+The package manager is inferred for common distributions and defaults to `apt`. Check the generated `packages.manager` value for images not based on Debian or Ubuntu.
 
 ## Installation
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/fperreau/AI-Test.git
-   cd AI-Test
-   ```
-
-2. Build the application:
-   ```bash
-   go build -o AI-Test
-   ```
-
-## Usage
+Install Go 1.21 or later, Distrobuilder, and Incus, then build the converter:
 
 ```bash
-./AI-Test nginx.dkb > nginx.yaml
+go build -o AI-Test .
 ```
 
-## Example
+## Convert a Dockerfile
 
-### Input Dockerfile (nginx.dkb)
+```bash
+./AI-Test nginx.dkf > distrobuilder.yaml
+```
+
+`COPY` sources are resolved relative to the Dockerfile, not relative to the directory from which the converter is launched.
+
+For example:
 
 ```dockerfile
 FROM ubuntu:22.04
-
-# Install dependencies
-RUN apt-get update && apt-get install -y \
-    nginx \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy nginx configuration
-COPY nginx.conf /etc/nginx/nginx.conf
-
-# Copy website content
-COPY website/ /var/www/html/
-
-# Expose port 80
-EXPOSE 80
-
-# Start nginx
+RUN apt-get update && apt-get install -y nginx
+ENTRYPOINT ["/docker-entrypoint.sh"]
 CMD ["nginx", "-g", "daemon off;"]
 ```
 
-### Output YAML (nginx.yaml)
+The generated definition contains the selected source image and an executable entrypoint script:
 
 ```yaml
 image:
-  distribution: ubuntu
-  release: jammy
-  arch: amd64
+  distribution: "ubuntu"
+  release: "22.04"
+  architecture: "amd64"
 source:
-  type: download
-  url: http://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64-root.tar.xz
+  downloader: "docker-http"
+  url: "ubuntu:22.04"
+packages:
+  manager: "apt"
 targets:
-  lxd:
-    config:
-      - type: all
-        before: 5
-        content: |
-          #!/bin/sh
-          apt-get update && apt-get install -y nginx && rm -rf /var/lib/apt/lists/*
-    post_files:
-      - path: /etc/nginx/nginx.conf
-        content: |
-          user www-data;
-          worker_processes auto;
-          pid /run/nginx.pid;
-          events {
-              worker_connections 1024;
-          }
-          http {
-              include /etc/nginx/mime.types;
-              default_type application/octet-stream;
-              sendfile on;
-              keepalive_timeout 65;
-              server {
-                  listen 80;
-                  server_name localhost;
-                  location / {
-                      root /var/www/html;
-                      index index.html index.htm;
-                  }
-              }
-          }
-      - path: /var/www/html/index.html
-        content: |
-          <!DOCTYPE html>
-          <html>
-          <head>
-              <title>Welcome to Nginx!</title>
-          </head>
-          <body>
-              <h1>Success! The Nginx server is running.</h1>
-          </body>
-          </html>
-    post_scripts:
-      - |
-        #!/bin/sh
-        incus config device add ${CONTAINER_NAME} nginx-port proxy listen=tcp:0.0.0.0:80 connect=tcp:127.0.0.1:80
-      - |
-        #!/bin/sh
-        incus exec ${CONTAINER_NAME} -- nginx -g daemon off;
+  incus: {}
+files:
+  - generator: dump
+    path: "/usr/local/bin/docker-entrypoint"
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /docker-entrypoint.sh nginx -g 'daemon off;'
+actions:
+  - trigger: post-unpack
+    action: |
+      #!/bin/sh
+      set -e
+      apt-get update && apt-get install -y nginx
+```
+
+## Build an Incus image with Distrobuilder
+
+Run Distrobuilder with an account that has the privileges required to build images:
+
+```bash
+sudo distrobuilder build-incus distrobuilder.yaml
+```
+
+By default, this creates a split image consisting of `incus.tar.xz` and `rootfs.squashfs`. To build and import the image into the local Incus server with the alias `my-nginx`:
+
+```bash
+sudo distrobuilder build-incus distrobuilder.yaml --import-into-incus=my-nginx
+incus launch my-nginx my-nginx-container
+```
+
+The `docker-http` downloader needs network access to the image registry. Registry authentication, when required, must be configured for Distrobuilder.
+
+## Entrypoint and container startup
+
+Incus system containers do not use Docker's OCI startup semantics. The converter writes the combined `ENTRYPOINT` and `CMD` to `/usr/local/bin/docker-entrypoint`, but does not automatically execute it when the instance starts.
+
+The script can be run manually:
+
+```bash
+incus exec my-nginx-container -- /usr/local/bin/docker-entrypoint
+```
+
+For automatic startup, install and enable an init service in the image or configure the instance's startup mechanism separately.
+
+## Development
+
+```bash
+go test ./...
+go vet ./...
+go build ./...
 ```
 
 ## Contributing
 
-Contributions are welcome! Please open an issue or submit a pull request.
+Contributions are welcome. Please open an issue or submit a pull request.
 
 ## License
 
