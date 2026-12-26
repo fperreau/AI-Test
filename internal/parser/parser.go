@@ -8,6 +8,7 @@ import (
 
 type Dockerfile struct {
 	Instructions []Instruction
+	SourceDir    string
 }
 
 type Instruction struct {
