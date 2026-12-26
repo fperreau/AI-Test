@@ -6,7 +6,7 @@ import (
 )
 
 func TestParseDockerfile(t *testing.T) {
-	content := "from ubuntu:22.04\n\nrun echo hello\n"
+	content := "from ubuntu:22.04\n\nentrypoint [\"/init\"]\n"
 
 	got, err := ParseDockerfile(content)
 	if err != nil {
@@ -15,7 +15,7 @@ func TestParseDockerfile(t *testing.T) {
 
 	want := &Dockerfile{Instructions: []Instruction{
 		{Type: "FROM", Content: "from ubuntu:22.04", Line: 1},
-		{Type: "RUN", Content: "run echo hello", Line: 3},
+		{Type: "ENTRYPOINT", Content: "entrypoint [\"/init\"]", Line: 3},
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("ParseDockerfile() = %#v, want %#v", got, want)

@@ -3,74 +3,129 @@ package optimizer
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/fperreau/AI-Test/internal/translator"
 )
 
+type outputFile struct {
+	path    string
+	content string
+	mode    string
+}
+
 func OptimizeYAML(yamlIntermediate *translator.YAMLIntermediate) (string, error) {
-	// Merge consecutive RUN commands
-	mergedScripts := mergeScripts(yamlIntermediate.Scripts)
-
-	// Generate the YAML content
-	var yamlBuilder strings.Builder
-
-	// Write the image section
-	yamlBuilder.WriteString("image:\n")
-	yamlBuilder.WriteString("  distribution: ubuntu\n")
-	yamlBuilder.WriteString("  release: jammy\n")
-	yamlBuilder.WriteString("  arch: amd64\n")
-
-	// Write the source section
-	yamlBuilder.WriteString("source:\n")
-	yamlBuilder.WriteString("  type: download\n")
-	yamlBuilder.WriteString("  url: http://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64-root.tar.xz\n")
-
-	// Write the targets section
-	yamlBuilder.WriteString("targets:\n")
-	yamlBuilder.WriteString("  lxd:\n")
-
-	// Write the config section with merged scripts
-	yamlBuilder.WriteString("    config:\n")
-	yamlBuilder.WriteString("      - type: all\n")
-	yamlBuilder.WriteString("        before: 5\n")
-	yamlBuilder.WriteString("        content: |\n")
-	yamlBuilder.WriteString("          #!/bin/sh\n")
-	for _, script := range mergedScripts {
-		yamlBuilder.WriteString(fmt.Sprintf("          %s\n", script))
+	if yamlIntermediate == nil {
+		return "", fmt.Errorf("YAML intermediate is nil")
 	}
 
-	// Write the post_files section
-	if len(yamlIntermediate.Files) > 0 {
-		yamlBuilder.WriteString("    post_files:\n")
-		paths := make([]string, 0, len(yamlIntermediate.Files))
-		for path := range yamlIntermediate.Files {
+	image := yamlIntermediate.Image
+	if image.Distribution == "" {
+		image.Distribution = "ubuntu"
+	}
+	if image.Release == "" {
+		image.Release = "jammy"
+	}
+	if image.Architecture == "" {
+		image.Architecture = "amd64"
+	}
+	source := yamlIntermediate.Source
+	if source.Downloader == "" {
+		source.Downloader = "docker-http"
+	}
+	if source.URL == "" {
+		source.URL = "ubuntu:jammy"
+	}
+	manager := yamlIntermediate.PackageManager
+	if manager == "" {
+		manager = "apt"
+	}
+
+	var yamlBuilder strings.Builder
+	yamlBuilder.WriteString("image:\n")
+	writeScalar(&yamlBuilder, "  ", "distribution", image.Distribution)
+	writeScalar(&yamlBuilder, "  ", "release", image.Release)
+	writeScalar(&yamlBuilder, "  ", "architecture", image.Architecture)
+	yamlBuilder.WriteString("source:\n")
+	writeScalar(&yamlBuilder, "  ", "downloader", source.Downloader)
+	writeScalar(&yamlBuilder, "  ", "url", source.URL)
+	yamlBuilder.WriteString("packages:\n")
+	writeScalar(&yamlBuilder, "  ", "manager", manager)
+	yamlBuilder.WriteString("targets:\n")
+	yamlBuilder.WriteString("  incus: {}\n")
+
+	files := make(map[string]outputFile, len(yamlIntermediate.Files)+1)
+	for path, content := range yamlIntermediate.Files {
+		files[path] = outputFile{path: path, content: content}
+	}
+	if startupScript := yamlIntermediate.StartupScript(); startupScript != "" {
+		files[translator.EntrypointPath] = outputFile{
+			path:    translator.EntrypointPath,
+			content: startupScript,
+			mode:    "0755",
+		}
+	}
+	if len(files) > 0 {
+		yamlBuilder.WriteString("files:\n")
+		paths := make([]string, 0, len(files))
+		for path := range files {
 			paths = append(paths, path)
 		}
 		sort.Strings(paths)
 		for _, path := range paths {
-			yamlBuilder.WriteString(fmt.Sprintf("      - path: %s\n", path))
-			yamlBuilder.WriteString("        content: |\n")
-			lines := strings.Split(yamlIntermediate.Files[path], "\n")
-			for _, line := range lines {
-				yamlBuilder.WriteString(fmt.Sprintf("          %s\n", line))
-			}
+			writeFile(&yamlBuilder, files[path])
 		}
 	}
 
-	// Write the post_scripts section
-	if len(yamlIntermediate.PostScripts) > 0 {
-		yamlBuilder.WriteString("    post_scripts:\n")
-		for _, script := range yamlIntermediate.PostScripts {
-			yamlBuilder.WriteString("      - |\n")
-			lines := strings.Split(script, "\n")
-			for _, line := range lines {
-				yamlBuilder.WriteString(fmt.Sprintf("        %s\n", line))
-			}
-		}
+	mergedScripts := mergeScripts(yamlIntermediate.Scripts)
+	if len(mergedScripts) > 0 {
+		yamlBuilder.WriteString("actions:\n")
+		yamlBuilder.WriteString("  - trigger: post-unpack\n")
+		yamlBuilder.WriteString("    action: |\n")
+		script := "#!/bin/sh\nset -e\n" + strings.Join(mergedScripts, "\n") + "\n"
+		writeBlock(&yamlBuilder, script, "      ")
+	}
+
+	for _, warning := range yamlIntermediate.Warnings {
+		writeComment(&yamlBuilder, warning)
+	}
+	for _, port := range yamlIntermediate.ExposedPorts {
+		writeComment(&yamlBuilder, fmt.Sprintf("EXPOSE %s: configure the corresponding Incus device on the instance", port))
 	}
 
 	return yamlBuilder.String(), nil
+}
+
+func writeScalar(builder *strings.Builder, indent, key, value string) {
+	fmt.Fprintf(builder, "%s%s: %s\n", indent, key, strconv.Quote(value))
+}
+
+func writeFile(builder *strings.Builder, file outputFile) {
+	builder.WriteString("  - generator: dump\n")
+	writeScalar(builder, "    ", "path", file.path)
+	if file.mode != "" {
+		writeScalar(builder, "    ", "mode", file.mode)
+	}
+	builder.WriteString("    content: |\n")
+	writeBlock(builder, file.content, "      ")
+}
+
+func writeBlock(builder *strings.Builder, content, indent string) {
+	content = strings.TrimSuffix(content, "\n")
+	for _, line := range strings.Split(content, "\n") {
+		builder.WriteString(indent)
+		builder.WriteString(line)
+		builder.WriteString("\n")
+	}
+}
+
+func writeComment(builder *strings.Builder, comment string) {
+	for _, line := range strings.Split(comment, "\n") {
+		builder.WriteString("# ")
+		builder.WriteString(line)
+		builder.WriteString("\n")
+	}
 }
 
 func mergeScripts(scripts []string) []string {

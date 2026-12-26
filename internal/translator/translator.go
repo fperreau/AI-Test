@@ -11,21 +11,61 @@ import (
 	"github.com/fperreau/AI-Test/internal/parser"
 )
 
+const EntrypointPath = "/usr/local/bin/docker-entrypoint"
+
+type Image struct {
+	Distribution string
+	Release      string
+	Architecture string
+}
+
+type Source struct {
+	Downloader string
+	URL        string
+}
+
+type Command struct {
+	Args  []string
+	Shell bool
+}
+
 type YAMLIntermediate struct {
-	Scripts     []string
-	Files       map[string]string
-	PostScripts []string
+	Image          Image
+	Source         Source
+	PackageManager string
+	Scripts        []string
+	Files          map[string]string
+	Entrypoint     *Command
+	CMD            *Command
+	ExposedPorts   []string
+	Warnings       []string
 }
 
 func TranslateDockerfile(dockerfile *parser.Dockerfile) (*YAMLIntermediate, error) {
-	yaml := &YAMLIntermediate{
-		Files: make(map[string]string),
+	if dockerfile == nil {
+		return nil, fmt.Errorf("dockerfile is nil")
 	}
+
+	yaml := &YAMLIntermediate{
+		Files:          make(map[string]string),
+		PackageManager: "apt",
+	}
+	foundFrom := false
 
 	for _, instruction := range dockerfile.Instructions {
 		switch instruction.Type {
 		case "FROM":
-			continue
+			if foundFrom {
+				return nil, fmt.Errorf("multiple FROM instructions are not supported")
+			}
+			image, source, manager, err := translateFrom(instruction)
+			if err != nil {
+				return nil, err
+			}
+			yaml.Image = image
+			yaml.Source = source
+			yaml.PackageManager = manager
+			foundFrom = true
 		case "RUN":
 			script, err := translateRun(instruction)
 			if err != nil {
@@ -33,23 +73,116 @@ func TranslateDockerfile(dockerfile *parser.Dockerfile) (*YAMLIntermediate, erro
 			}
 			yaml.Scripts = append(yaml.Scripts, script)
 		case "COPY":
-			err := translateCopy(instruction, dockerfile.SourceDir, yaml)
-			if err != nil {
+			if err := translateCopy(instruction, dockerfile.SourceDir, yaml); err != nil {
 				return nil, err
 			}
 		case "EXPOSE":
-			script := translateExpose(instruction)
-			yaml.PostScripts = append(yaml.PostScripts, script)
+			ports, err := translateExpose(instruction)
+			if err != nil {
+				return nil, err
+			}
+			yaml.ExposedPorts = append(yaml.ExposedPorts, ports...)
 		case "CMD":
-			script := translateCMD(instruction)
-			yaml.PostScripts = append(yaml.PostScripts, script)
+			command, err := parseCommand(instruction)
+			if err != nil {
+				return nil, err
+			}
+			yaml.CMD = command
+		case "ENTRYPOINT":
+			command, err := parseCommand(instruction)
+			if err != nil {
+				return nil, err
+			}
+			yaml.Entrypoint = command
 		default:
-			// Handle unsupported instructions
-			yaml.Scripts = append(yaml.Scripts, fmt.Sprintf("# Unsupported instruction: %s", instruction.Type))
+			yaml.Warnings = append(yaml.Warnings, fmt.Sprintf("Unsupported instruction: %s", instruction.Type))
 		}
 	}
 
+	if !foundFrom {
+		return nil, fmt.Errorf("missing FROM instruction")
+	}
+
 	return yaml, nil
+}
+
+func translateFrom(instruction parser.Instruction) (Image, Source, string, error) {
+	fields := strings.Fields(instructionArguments(instruction.Content))
+	if len(fields) == 0 {
+		return Image{}, Source{}, "", fmt.Errorf("invalid FROM instruction: %s", instruction.Content)
+	}
+
+	architecture := "amd64"
+	reference := ""
+	for _, field := range fields {
+		if strings.HasPrefix(field, "--platform=") {
+			platform := strings.TrimPrefix(field, "--platform=")
+			if !strings.Contains(platform, "$") {
+				parts := strings.Split(platform, "/")
+				if len(parts) > 0 && parts[len(parts)-1] != "" {
+					architecture = parts[len(parts)-1]
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(field, "--") {
+			continue
+		}
+		reference = field
+		break
+	}
+
+	if reference == "" {
+		return Image{}, Source{}, "", fmt.Errorf("invalid FROM instruction: %s", instruction.Content)
+	}
+	if reference == "scratch" {
+		return Image{}, Source{}, "", fmt.Errorf("FROM scratch is not supported")
+	}
+
+	name := reference
+	if digest := strings.Index(name, "@"); digest >= 0 {
+		name = name[:digest]
+	}
+	tag := "latest"
+	lastSlash := strings.LastIndex(name, "/")
+	if colon := strings.LastIndex(name, ":"); colon > lastSlash {
+		tag = name[colon+1:]
+		name = name[:colon]
+	}
+	if name == "" || tag == "" {
+		return Image{}, Source{}, "", fmt.Errorf("invalid FROM instruction: %s", instruction.Content)
+	}
+
+	distribution := name
+	if slash := strings.LastIndex(distribution, "/"); slash >= 0 {
+		distribution = distribution[slash+1:]
+	}
+	if distribution == "" {
+		return Image{}, Source{}, "", fmt.Errorf("invalid FROM instruction: %s", instruction.Content)
+	}
+
+	image := Image{
+		Distribution: distribution,
+		Release:      tag,
+		Architecture: architecture,
+	}
+	source := Source{Downloader: "docker-http", URL: reference}
+	return image, source, packageManager(distribution), nil
+}
+
+func packageManager(distribution string) string {
+	switch strings.ToLower(distribution) {
+	case "alpine":
+		return "apk"
+	case "centos", "fedora", "rhel", "rocky", "rockylinux", "almalinux":
+		return "dnf"
+	case "arch", "archlinux":
+		return "pacman"
+	case "opensuse", "opensuse-leap", "opensuse-tumbleweed":
+		return "zypper"
+	default:
+		return "apt"
+	}
 }
 
 func translateRun(instruction parser.Instruction) (string, error) {
@@ -58,6 +191,12 @@ func translateRun(instruction parser.Instruction) (string, error) {
 		return "", fmt.Errorf("invalid RUN instruction: %s", instruction.Content)
 	}
 
+	if strings.HasPrefix(cmd, "[") {
+		var args []string
+		if err := json.Unmarshal([]byte(cmd), &args); err == nil && len(args) > 0 {
+			return joinShellArgs(args), nil
+		}
+	}
 	return strings.Join(strings.Fields(cmd), " "), nil
 }
 
@@ -143,34 +282,88 @@ func copyArguments(content string) ([]string, error) {
 	return strings.Fields(args), nil
 }
 
-func translateExpose(instruction parser.Instruction) string {
-	parts := strings.Fields(instructionArguments(instruction.Content))
-	if len(parts) == 0 {
-		return fmt.Sprintf("# Invalid EXPOSE instruction: %s", instruction.Content)
-	}
-
-	port := parts[0]
-
-	// Generate the post-script to configure the port
-	return fmt.Sprintf(`#!/bin/sh
-incus config device add ${CONTAINER_NAME} nginx-port proxy listen=tcp:0.0.0.0:%s connect=tcp:127.0.0.1:%s`, port, port)
-}
-
-func translateCMD(instruction parser.Instruction) string {
+func parseCommand(instruction parser.Instruction) (*Command, error) {
 	args := instructionArguments(instruction.Content)
 	if args == "" {
-		return fmt.Sprintf("# Invalid CMD instruction: %s", instruction.Content)
+		return nil, fmt.Errorf("invalid %s instruction: %s", instruction.Type, instruction.Content)
 	}
 
 	if strings.HasPrefix(args, "[") {
-		var command []string
-		if err := json.Unmarshal([]byte(args), &command); err != nil || len(command) == 0 {
-			return fmt.Sprintf("# Invalid CMD instruction: %s", instruction.Content)
+		var argv []string
+		if err := json.Unmarshal([]byte(args), &argv); err != nil {
+			return nil, fmt.Errorf("invalid %s instruction: %s", instruction.Type, instruction.Content)
 		}
-		args = strings.Join(command, " ")
+		if len(argv) == 0 {
+			return nil, fmt.Errorf("invalid %s instruction: %s", instruction.Type, instruction.Content)
+		}
+		return &Command{Args: argv}, nil
 	}
 
-	// Generate the post-script to start the service
-	return fmt.Sprintf(`#!/bin/sh
-incus exec ${CONTAINER_NAME} -- %s`, args)
+	return &Command{Args: []string{args}, Shell: true}, nil
+}
+
+func translateExpose(instruction parser.Instruction) ([]string, error) {
+	ports := strings.Fields(instructionArguments(instruction.Content))
+	if len(ports) == 0 {
+		return nil, fmt.Errorf("invalid EXPOSE instruction: %s", instruction.Content)
+	}
+	return ports, nil
+}
+
+func (y *YAMLIntermediate) StartupScript() string {
+	if y == nil {
+		return ""
+	}
+
+	var args []string
+	switch {
+	case y.Entrypoint != nil:
+		args = y.Entrypoint.argv()
+		if !y.Entrypoint.Shell && y.CMD != nil {
+			args = append(args, y.CMD.argv()...)
+		}
+	case y.CMD != nil:
+		args = y.CMD.argv()
+	default:
+		return ""
+	}
+
+	if len(args) == 0 {
+		return ""
+	}
+	return "#!/bin/sh\nexec " + joinShellArgs(args) + "\n"
+}
+
+func (c Command) argv() []string {
+	if c.Shell && len(c.Args) > 0 {
+		return []string{"/bin/sh", "-c", c.Args[0]}
+	}
+	return append([]string(nil), c.Args...)
+}
+
+func joinShellArgs(args []string) string {
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = shellQuote(arg)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func shellQuote(value string) string {
+	if value == "" {
+		return "''"
+	}
+
+	safe := true
+	for _, r := range value {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_@%+=:,./-", r) {
+			continue
+		}
+		safe = false
+		break
+	}
+	if safe {
+		return value
+	}
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
 }
